@@ -1,0 +1,13 @@
+Controller/Controller
+Controller/Makefile
+Controller/moc_*.cpp
+Controller/.qmake.stash
+Controller/.qtcreator/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.order
+*.symvers
+.*.cmd
+.tmp_versions/
