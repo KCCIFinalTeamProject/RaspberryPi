@@ -11,8 +11,8 @@ default: module app
 module:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
 
-app: $(APP).c
-	$(CC) -O2 -Wall -pthread -o $(APP) $(APP).c
+app: $(APP).c ctrl_ioctl.h
+	$(CC) -O2 -Wall -Wextra -o $(APP) $(APP).c -lm
 
 load:
 	sudo insmod $(MOD).ko

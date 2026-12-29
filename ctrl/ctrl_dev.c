@@ -1,6 +1,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/version.h>
 #include <linux/fs.h>
 #include <linux/device.h>
 #include <linux/errno.h>
@@ -12,84 +13,81 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/spinlock.h>
+#include <linux/timer.h>
 #include <linux/wait.h>
 #include <linux/poll.h>
 #include <linux/uaccess.h>
 #include <linux/jiffies.h>
-#include <linux/ioctl.h>
 
-#define CTRL_DEV_NAME       "ctrl_dev"
+#include "ctrl_ioctl.h"
+
 #define CTRL_CLASS_NAME     "ctrl_class"
-#define CTRL_DEV_MAJOR      230
 
 #define GPIO_BASE           512
-#define GPIO_BTN_SOL        (GPIO_BASE + 22)
-#define GPIO_BTN_RST        (GPIO_BASE + 23)
+#define GPIO_BTN_FIRE       (GPIO_BASE + 22)    /* BCM22: 솔레노이드 발사 버튼 (Active-Low) */
+#define GPIO_BTN_MODE       (GPIO_BASE + 23)    /* BCM23: 발사 모드 변경 버튼 (Active-Low) */
 
-#define CTRL_IOC_MAGIC      'R'
-#define CTRL_IOC_GET_STATE  _IOR(CTRL_IOC_MAGIC, 5, struct ctrl_state)
-
-struct ctrl_state {
-    unsigned int btn_sol_presses;
-    unsigned int btn_rst_presses;
-};
+#define BTN_DEBOUNCE_MS     30
 
 static struct class *ctrl_class;
 static struct device *ctrl_device;
 
-static int btn_sol_irq = -1;
-static int btn_rst_irq = -1;
+static int btn_fire_irq = -1;
+static int btn_mode_irq = -1;
 
-static unsigned int btn_sol_presses = 0;
-static unsigned int btn_rst_presses = 0;
+static struct timer_list btn_fire_timer;
+static struct timer_list btn_mode_timer;
+
+static int fire_pressed = 0;
+static int mode_btn_pressed = 0;
+static int fire_mode = CTRL_FIRE_MODE_SINGLE;
+static unsigned int fire_press_count = 0;
+static unsigned int mode_press_count = 0;
 static int event_ready = 0;
-
-static unsigned long last_btn_sol_j = 0;
-static unsigned long last_btn_rst_j = 0;
 
 static DEFINE_SPINLOCK(ctrl_lock);
 static DECLARE_WAIT_QUEUE_HEAD(ctrl_waitq);
+
+static void delete_timer_safe(struct timer_list *t)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+    timer_delete_sync(t);
+#else
+    del_timer_sync(t);
+#endif
+}
 
 static int configure_input_pull(unsigned int gpio, enum pin_config_param pull)
 {
     struct gpio_desc *desc = gpio_to_desc(gpio);
     int ret;
 
-    if (!desc) {
-        pr_err("%s: gpio_to_desc failed for GPIO %u\n", CTRL_DEV_NAME, gpio);
+    if (!desc)
         return -EINVAL;
-    }
 
     ret = gpiod_direction_input(desc);
-    if (ret) {
-        pr_err("%s: gpiod_direction_input failed for GPIO %u (%d)\n",
-               CTRL_DEV_NAME, gpio, ret);
+    if (ret)
         return ret;
-    }
 
-    ret = gpiod_set_config(desc, pinconf_to_config_packed(pull, 1));
-    if (ret) {
-        pr_warn("%s: gpiod_set_config(%d) failed for GPIO %u (%d)\n",
-                CTRL_DEV_NAME, pull, gpio, ret);
-    }
+    (void)gpiod_set_config(desc, pinconf_to_config_packed(pull, 1));
 
     return 0;
 }
 
-/* 버튼 1 (BCM22) */
-static irqreturn_t btn_sol_isr(int irq, void *data)
+/* BCM22 디바운스 콜백: 발사 버튼 눌림/뗌 상태 반영 */
+static void btn_fire_debounce_cb(struct timer_list *t)
 {
-    unsigned long now = jiffies;
     unsigned long flags;
+    int pressed = (gpio_get_value(GPIO_BTN_FIRE) == 0) ? 1 : 0;
     bool wake = false;
 
-    if (gpio_get_value(GPIO_BTN_SOL) != 0)
-        return IRQ_HANDLED;
+    (void)t;
 
     spin_lock_irqsave(&ctrl_lock, flags);
-    if (time_after(now, last_btn_sol_j + msecs_to_jiffies(200))) {
-        btn_sol_presses++;
-        last_btn_sol_j = now;
+    if (pressed != fire_pressed) {
+        fire_pressed = pressed;
+        if (pressed)
+            fire_press_count++;
         WRITE_ONCE(event_ready, 1);
         wake = true;
     }
@@ -97,109 +95,141 @@ static irqreturn_t btn_sol_isr(int irq, void *data)
 
     if (wake)
         wake_up_interruptible(&ctrl_waitq);
+}
 
+/* BCM23 디바운스 콜백: 단발(0) -> 점사(1) -> 연사(2) 순환 */
+static void btn_mode_debounce_cb(struct timer_list *t)
+{
+    unsigned long flags;
+    int pressed = (gpio_get_value(GPIO_BTN_MODE) == 0) ? 1 : 0;
+    bool wake = false;
+
+    (void)t;
+
+    spin_lock_irqsave(&ctrl_lock, flags);
+    if (pressed != mode_btn_pressed) {
+        mode_btn_pressed = pressed;
+        if (pressed) {
+            fire_mode = (fire_mode + 1) % CTRL_FIRE_MODE_COUNT;
+            mode_press_count++;
+            WRITE_ONCE(event_ready, 1);
+            wake = true;
+        }
+    }
+    spin_unlock_irqrestore(&ctrl_lock, flags);
+
+    if (wake)
+        wake_up_interruptible(&ctrl_waitq);
+}
+
+static irqreturn_t btn_fire_isr(int irq, void *data)
+{
+    (void)irq;
+    (void)data;
+    mod_timer(&btn_fire_timer, jiffies + msecs_to_jiffies(BTN_DEBOUNCE_MS));
     return IRQ_HANDLED;
 }
 
-/* 버튼 2 (BCM23) */
-static irqreturn_t btn_rst_isr(int irq, void *data)
+static irqreturn_t btn_mode_isr(int irq, void *data)
 {
-    unsigned long now = jiffies;
-    unsigned long flags;
-    bool wake = false;
-
-    if (gpio_get_value(GPIO_BTN_RST) != 0)
-        return IRQ_HANDLED;
-
-    spin_lock_irqsave(&ctrl_lock, flags);
-    if (time_after(now, last_btn_rst_j + msecs_to_jiffies(200))) {
-        btn_rst_presses++;
-        last_btn_rst_j = now;
-        WRITE_ONCE(event_ready, 1);
-        wake = true;
-    }
-    spin_unlock_irqrestore(&ctrl_lock, flags);
-
-    if (wake)
-        wake_up_interruptible(&ctrl_waitq);
-
+    (void)irq;
+    (void)data;
+    mod_timer(&btn_mode_timer, jiffies + msecs_to_jiffies(BTN_DEBOUNCE_MS));
     return IRQ_HANDLED;
 }
 
 static void gpio_ctrl_free(void)
 {
-    if (btn_rst_irq >= 0) {
-        free_irq(btn_rst_irq, NULL);
-        btn_rst_irq = -1;
+    if (btn_mode_irq >= 0) {
+        free_irq(btn_mode_irq, NULL);
+        btn_mode_irq = -1;
     }
-    if (btn_sol_irq >= 0) {
-        free_irq(btn_sol_irq, NULL);
-        btn_sol_irq = -1;
+    if (btn_fire_irq >= 0) {
+        free_irq(btn_fire_irq, NULL);
+        btn_fire_irq = -1;
     }
 
-    gpio_free(GPIO_BTN_RST);
-    gpio_free(GPIO_BTN_SOL);
+    delete_timer_safe(&btn_mode_timer);
+    delete_timer_safe(&btn_fire_timer);
+
+    gpio_free(GPIO_BTN_MODE);
+    gpio_free(GPIO_BTN_FIRE);
 }
 
 static int gpio_ctrl_init(void)
 {
     int ret;
 
-    ret = gpio_request(GPIO_BTN_SOL, "btn_sol");
+    timer_setup(&btn_fire_timer, btn_fire_debounce_cb, 0);
+    timer_setup(&btn_mode_timer, btn_mode_debounce_cb, 0);
+
+    ret = gpio_request(GPIO_BTN_FIRE, "btn_fire");
     if (ret < 0)
         return ret;
-    ret = configure_input_pull(GPIO_BTN_SOL, PIN_CONFIG_BIAS_PULL_UP);
+    ret = configure_input_pull(GPIO_BTN_FIRE, PIN_CONFIG_BIAS_PULL_UP);
     if (ret < 0)
-        goto err_btn_sol;
+        goto err_btn_fire;
 
-    ret = gpio_request(GPIO_BTN_RST, "btn_rst");
+    ret = gpio_request(GPIO_BTN_MODE, "btn_mode");
     if (ret < 0)
-        goto err_btn_sol;
-    ret = configure_input_pull(GPIO_BTN_RST, PIN_CONFIG_BIAS_PULL_UP);
+        goto err_btn_fire;
+    ret = configure_input_pull(GPIO_BTN_MODE, PIN_CONFIG_BIAS_PULL_UP);
     if (ret < 0)
-        goto err_btn_rst;
+        goto err_btn_mode;
 
-    btn_sol_irq = gpio_to_irq(GPIO_BTN_SOL);
-    if (btn_sol_irq < 0) {
-        ret = btn_sol_irq;
-        goto err_btn_rst;
+    fire_pressed = (gpio_get_value(GPIO_BTN_FIRE) == 0) ? 1 : 0;
+    mode_btn_pressed = (gpio_get_value(GPIO_BTN_MODE) == 0) ? 1 : 0;
+
+    btn_fire_irq = gpio_to_irq(GPIO_BTN_FIRE);
+    if (btn_fire_irq < 0) {
+        ret = btn_fire_irq;
+        goto err_btn_mode;
     }
-    ret = request_irq(btn_sol_irq, btn_sol_isr, IRQF_TRIGGER_FALLING, "ctrl_btn_sol_irq", NULL);
+    ret = request_irq(btn_fire_irq, btn_fire_isr,
+                      IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING,
+                      "ctrl_btn_fire_irq", NULL);
     if (ret < 0) {
-        btn_sol_irq = -1;
-        goto err_btn_rst;
+        btn_fire_irq = -1;
+        goto err_btn_mode;
     }
 
-    btn_rst_irq = gpio_to_irq(GPIO_BTN_RST);
-    if (btn_rst_irq < 0) {
-        ret = btn_rst_irq;
-        goto err_btn_sol_irq;
+    btn_mode_irq = gpio_to_irq(GPIO_BTN_MODE);
+    if (btn_mode_irq < 0) {
+        ret = btn_mode_irq;
+        goto err_btn_fire_irq;
     }
-    ret = request_irq(btn_rst_irq, btn_rst_isr, IRQF_TRIGGER_FALLING, "ctrl_btn_rst_irq", NULL);
+    ret = request_irq(btn_mode_irq, btn_mode_isr,
+                      IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING,
+                      "ctrl_btn_mode_irq", NULL);
     if (ret < 0) {
-        btn_rst_irq = -1;
-        goto err_btn_sol_irq;
+        btn_mode_irq = -1;
+        goto err_btn_fire_irq;
     }
 
     return 0;
 
-err_btn_sol_irq:
-    free_irq(btn_sol_irq, NULL);
-    btn_sol_irq = -1;
-err_btn_rst:
-    gpio_free(GPIO_BTN_RST);
-err_btn_sol:
-    gpio_free(GPIO_BTN_SOL);
+err_btn_fire_irq:
+    free_irq(btn_fire_irq, NULL);
+    btn_fire_irq = -1;
+    delete_timer_safe(&btn_fire_timer);
+err_btn_mode:
+    gpio_free(GPIO_BTN_MODE);
+err_btn_fire:
+    gpio_free(GPIO_BTN_FIRE);
     return ret;
 }
 
 static int ctrl_open(struct inode *inode, struct file *filp)
 {
+    (void)inode;
+    (void)filp;
     return 0;
 }
 
 static int ctrl_release(struct inode *inode, struct file *filp)
 {
+    (void)inode;
+    (void)filp;
     return 0;
 }
 
@@ -207,6 +237,8 @@ static ssize_t ctrl_read(struct file *filp, char __user *buf, size_t count, loff
 {
     struct ctrl_state st;
     unsigned long flags;
+
+    (void)f_pos;
 
     if (count < sizeof(st))
         return -EINVAL;
@@ -217,8 +249,10 @@ static ssize_t ctrl_read(struct file *filp, char __user *buf, size_t count, loff
     }
 
     spin_lock_irqsave(&ctrl_lock, flags);
-    st.btn_sol_presses = btn_sol_presses;
-    st.btn_rst_presses = btn_rst_presses;
+    st.fire_pressed     = fire_pressed;
+    st.fire_mode        = fire_mode;
+    st.fire_press_count = fire_press_count;
+    st.mode_press_count = mode_press_count;
     WRITE_ONCE(event_ready, 0);
     spin_unlock_irqrestore(&ctrl_lock, flags);
 
@@ -232,15 +266,37 @@ static long ctrl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
     struct ctrl_state st;
     unsigned long flags;
+    int val;
+    bool wake = false;
+
+    (void)filp;
 
     switch (cmd) {
     case CTRL_IOC_GET_STATE:
         spin_lock_irqsave(&ctrl_lock, flags);
-        st.btn_sol_presses = btn_sol_presses;
-        st.btn_rst_presses = btn_rst_presses;
+        st.fire_pressed     = fire_pressed;
+        st.fire_mode        = fire_mode;
+        st.fire_press_count = fire_press_count;
+        st.mode_press_count = mode_press_count;
         spin_unlock_irqrestore(&ctrl_lock, flags);
         if (copy_to_user((struct ctrl_state __user *)arg, &st, sizeof(st)))
             return -EFAULT;
+        return 0;
+
+    case CTRL_IOC_SET_FIRE_MODE:
+        if (copy_from_user(&val, (int __user *)arg, sizeof(val)))
+            return -EFAULT;
+        if (val < 0 || val >= CTRL_FIRE_MODE_COUNT)
+            return -EINVAL;
+        spin_lock_irqsave(&ctrl_lock, flags);
+        if (fire_mode != val) {
+            fire_mode = val;
+            WRITE_ONCE(event_ready, 1);
+            wake = true;
+        }
+        spin_unlock_irqrestore(&ctrl_lock, flags);
+        if (wake)
+            wake_up_interruptible(&ctrl_waitq);
         return 0;
 
     default:
@@ -275,10 +331,6 @@ static const struct file_operations ctrl_fops = {
 static int __init ctrl_init(void)
 {
     int ret;
-    unsigned long init_j = jiffies - msecs_to_jiffies(500);
-
-    last_btn_sol_j = init_j;
-    last_btn_rst_j = init_j;
 
     ret = gpio_ctrl_init();
     if (ret < 0)
@@ -300,8 +352,6 @@ static int __init ctrl_init(void)
         goto err_device;
     }
 
-    pr_info("%s: loaded (major %d, Active-Low pull-up on GPIO %d, %d)\n",
-            CTRL_DEV_NAME, CTRL_DEV_MAJOR, GPIO_BTN_SOL, GPIO_BTN_RST);
     return 0;
 
 err_device:
@@ -319,12 +369,11 @@ static void __exit ctrl_exit(void)
     class_destroy(ctrl_class);
     unregister_chrdev(CTRL_DEV_MAJOR, CTRL_DEV_NAME);
     gpio_ctrl_free();
-    pr_info("%s: unloaded\n", CTRL_DEV_NAME);
 }
 
 module_init(ctrl_init);
 module_exit(ctrl_exit);
 
 MODULE_AUTHOR("Bushdoor");
-MODULE_DESCRIPTION("RPi4 Ctrl Driver");
+MODULE_DESCRIPTION("RPi4 Solenoid Trigger & Mode Button Driver");
 MODULE_LICENSE("Dual BSD/GPL");
