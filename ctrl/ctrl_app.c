@@ -22,21 +22,9 @@
 #define LISTEN_PORT         9000
 
 #define CTRL_IOC_MAGIC      'R'
-#define CTRL_IOC_SET_SOL    _IOW(CTRL_IOC_MAGIC, 1, int)
-#define CTRL_IOC_GET_IR     _IOR(CTRL_IOC_MAGIC, 2, unsigned int)
-#define CTRL_IOC_RST_IR     _IO(CTRL_IOC_MAGIC, 3)
-#define CTRL_IOC_READ_DHT   _IOR(CTRL_IOC_MAGIC, 4, struct dht11_data)
 #define CTRL_IOC_GET_STATE  _IOR(CTRL_IOC_MAGIC, 5, struct ctrl_state)
 
-struct dht11_data {
-    int temp_c;
-    int humi_pct;
-    int valid;
-};
-
 struct ctrl_state {
-    int sol_state;
-    unsigned int ir_count;
     unsigned int btn_sol_presses;
     unsigned int btn_rst_presses;
 };
@@ -55,7 +43,6 @@ static volatile int running = 1;
 
 static struct dual_joystick joy_state = {0, 0, 0, 0};
 
-static pthread_mutex_t drv_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t net_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t spi_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t joy_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -188,8 +175,8 @@ static void *event_thread(void *arg)
     (void)arg;
     struct pollfd pfd;
     struct ctrl_state st;
-    unsigned int last_ir = 0;
-    int last_sol = -1;
+    unsigned int last_sol_presses = 0;
+    unsigned int last_rst_presses = 0;
     char buf[64];
 
     while (running) {
@@ -198,39 +185,18 @@ static void *event_thread(void *arg)
         int ret = poll(&pfd, 1, 1000);
         if (ret > 0 && (pfd.revents & POLLIN)) {
             if (read(drv_fd, &st, sizeof(st)) == (ssize_t)sizeof(st)) {
-                if (st.ir_count != last_ir) {
-                    last_ir = st.ir_count;
-                    snprintf(buf, sizeof(buf), "IR:%u\n", st.ir_count);
+                if (st.btn_sol_presses != last_sol_presses) {
+                    last_sol_presses = st.btn_sol_presses;
+                    snprintf(buf, sizeof(buf), "BTN1:%u\n", st.btn_sol_presses);
                     send_line_to_qt(buf);
                 }
-                if (st.sol_state != last_sol) {
-                    last_sol = st.sol_state;
-                    snprintf(buf, sizeof(buf), "SOL:%d\n", st.sol_state);
+                if (st.btn_rst_presses != last_rst_presses) {
+                    last_rst_presses = st.btn_rst_presses;
+                    snprintf(buf, sizeof(buf), "BTN2:%u\n", st.btn_rst_presses);
                     send_line_to_qt(buf);
                 }
             }
         }
-    }
-    return NULL;
-}
-
-static void *dht_thread(void *arg)
-{
-    (void)arg;
-    struct dht11_data dht;
-    char buf[64];
-
-    while (running) {
-        memset(&dht, 0, sizeof(dht));
-        pthread_mutex_lock(&drv_mutex);
-        int ret = ioctl(drv_fd, CTRL_IOC_READ_DHT, &dht);
-        pthread_mutex_unlock(&drv_mutex);
-
-        if (ret == 0 && dht.valid) {
-            snprintf(buf, sizeof(buf), "DHT:%d,%d\n", dht.temp_c, dht.humi_pct);
-            send_line_to_qt(buf);
-        }
-        sleep(2);
     }
     return NULL;
 }
@@ -268,12 +234,10 @@ int main(void)
         return 1;
     }
 
-    pthread_t t_evt, t_dht, t_joy;
+    pthread_t t_evt, t_joy;
     pthread_create(&t_evt, NULL, event_thread, NULL);
-    pthread_create(&t_dht, NULL, dht_thread, NULL);
     pthread_create(&t_joy, NULL, joystick_thread, NULL);
     pthread_detach(t_evt);
-    pthread_detach(t_dht);
     pthread_detach(t_joy);
 
     printf("ctrl_app listening on port %d (MCP3208 on %s)...\n", LISTEN_PORT, SPI_DEV_PATH);

@@ -1,8 +1,10 @@
 Controller/Controller
 Controller/Makefile
 Controller/moc_*.cpp
+Controller/moc_predefs.h
 Controller/.qmake.stash
 Controller/.qtcreator/
+ctrl/ctrl_app
 *.o
 *.ko
 *.mod

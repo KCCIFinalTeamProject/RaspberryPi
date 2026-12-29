@@ -88,30 +88,24 @@ MainWindow::MainWindow(QWidget *parent)
     m_videoLabel->setStyleSheet("background-color: #111111; color: #cccccc;");
     root->addWidget(m_videoLabel, 1);
 
-    /* 3. 센서 및 조이스틱 2개 ADC 값 표시 영역 */
+    /* 3. 조이스틱 2개 ADC 값 표시 영역 */
     QGroupBox *sensorBox = new QGroupBox("Telemetry", this);
     QGridLayout *grid = new QGridLayout(sensorBox);
     grid->setContentsMargins(8, 6, 8, 6);
     grid->setVerticalSpacing(4);
 
-    m_dhtLabel     = new QLabel("온습도: -- °C / -- %", this);
-    m_irLabel      = new QLabel("IR 카운트: 0", this);
     m_joy1AdcLabel = new QLabel("조이스틱 1 (DC모터): X=0, Y=0", this);
     m_joy2AdcLabel = new QLabel("조이스틱 2 (서보): X=0, Y=0", this);
 
-    QFont infoFont = m_dhtLabel->font();
+    QFont infoFont = m_joy1AdcLabel->font();
     infoFont.setPointSize(11);
     infoFont.setBold(true);
 
-    m_dhtLabel->setFont(infoFont);
-    m_irLabel->setFont(infoFont);
     m_joy1AdcLabel->setFont(infoFont);
     m_joy2AdcLabel->setFont(infoFont);
 
-    grid->addWidget(m_dhtLabel, 0, 0);
-    grid->addWidget(m_irLabel, 0, 1);
-    grid->addWidget(m_joy1AdcLabel, 1, 0);
-    grid->addWidget(m_joy2AdcLabel, 1, 1);
+    grid->addWidget(m_joy1AdcLabel, 0, 0);
+    grid->addWidget(m_joy2AdcLabel, 0, 1);
     root->addWidget(sensorBox);
 
     /* 4. 장치 상태 표시 */
@@ -146,10 +140,6 @@ MainWindow::MainWindow(QWidget *parent)
         refreshInitialState();
         m_drvNotifier = new QSocketNotifier(m_drvFd, QSocketNotifier::Read, this);
         connect(m_drvNotifier, &QSocketNotifier::activated, this, &MainWindow::onDriverEvent);
-
-        m_dhtTimer = new QTimer(this);
-        connect(m_dhtTimer, &QTimer::timeout, this, &MainWindow::onReadDhtTimer);
-        m_dhtTimer->start(2000);
     }
 
     if (spiOk && m_spiFd >= 0) {
@@ -360,16 +350,12 @@ int MainWindow::readAdcChannel(int ch) {
 void MainWindow::refreshInitialState() {
     struct ctrl_state st;
     std::memset(&st, 0, sizeof(st));
-    if (::ioctl(m_drvFd, CTRL_IOC_GET_STATE, &st) == 0) {
-        m_irLabel->setText(QString("IR 카운트: %1").arg(st.ir_count));
-    }
+    (void)::ioctl(m_drvFd, CTRL_IOC_GET_STATE, &st);
 }
 
 void MainWindow::onDriverEvent() {
     struct ctrl_state st;
-    if (::read(m_drvFd, &st, sizeof(st)) == static_cast<ssize_t>(sizeof(st))) {
-        m_irLabel->setText(QString("IR 카운트: %1").arg(st.ir_count));
-    }
+    (void)::read(m_drvFd, &st, sizeof(st));
 }
 
 void MainWindow::onReadJoyTimer() {
@@ -382,12 +368,4 @@ void MainWindow::onReadJoyTimer() {
     m_joy2AdcLabel->setText(QString("조이스틱 2 (서보): X=%1, Y=%2").arg(x2).arg(y2));
 
     sendControlToJetson(x1, y1, x2, y2);
-}
-
-void MainWindow::onReadDhtTimer() {
-    struct dht11_data dht;
-    std::memset(&dht, 0, sizeof(dht));
-    if (::ioctl(m_drvFd, CTRL_IOC_READ_DHT, &dht) == 0 && dht.valid) {
-        m_dhtLabel->setText(QString("온습도: %1 °C / %2 %").arg(dht.temp_c).arg(dht.humi_pct));
-    }
 }
