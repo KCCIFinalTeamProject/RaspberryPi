@@ -24,6 +24,7 @@
 #define CTRL_CLASS_NAME     "ctrl_class"
 
 #define GPIO_BASE           512
+#define GPIO_FIRE_LED       (GPIO_BASE + 17)    /* BCM17: STM32 실제 솔레노이드 상태 표시 LED */
 #define GPIO_BTN_FIRE       (GPIO_BASE + 22)    /* BCM22: 솔레노이드 발사 버튼 (Active-Low) */
 #define GPIO_BTN_MODE       (GPIO_BASE + 23)    /* BCM23: 발사 모드 변경 버튼 (Active-Low) */
 
@@ -41,6 +42,7 @@ static struct timer_list btn_mode_timer;
 static int fire_pressed = 0;
 static int mode_btn_pressed = 0;
 static int fire_mode = CTRL_FIRE_MODE_SINGLE;
+static int led_on = 0;
 static unsigned int fire_press_count = 0;
 static unsigned int mode_press_count = 0;
 static int event_ready = 0;
@@ -74,7 +76,7 @@ static int configure_input_pull(unsigned int gpio, enum pin_config_param pull)
     return 0;
 }
 
-/* BCM22 디바운스 콜백: 발사 버튼 눌림/뗌 상태 반영 */
+/* BCM22 디바운스 콜백: 발사 트리거 눌림/뗌 상태 반영 */
 static void btn_fire_debounce_cb(struct timer_list *t)
 {
     unsigned long flags;
@@ -152,8 +154,11 @@ static void gpio_ctrl_free(void)
     delete_timer_safe(&btn_mode_timer);
     delete_timer_safe(&btn_fire_timer);
 
+    led_on = 0;
+    gpio_set_value(GPIO_FIRE_LED, 0);
     gpio_free(GPIO_BTN_MODE);
     gpio_free(GPIO_BTN_FIRE);
+    gpio_free(GPIO_FIRE_LED);
 }
 
 static int gpio_ctrl_init(void)
@@ -163,9 +168,16 @@ static int gpio_ctrl_init(void)
     timer_setup(&btn_fire_timer, btn_fire_debounce_cb, 0);
     timer_setup(&btn_mode_timer, btn_mode_debounce_cb, 0);
 
-    ret = gpio_request(GPIO_BTN_FIRE, "btn_fire");
+    ret = gpio_request(GPIO_FIRE_LED, "fire_led");
     if (ret < 0)
         return ret;
+    ret = gpio_direction_output(GPIO_FIRE_LED, 0);
+    if (ret < 0)
+        goto err_led;
+
+    ret = gpio_request(GPIO_BTN_FIRE, "btn_fire");
+    if (ret < 0)
+        goto err_led;
     ret = configure_input_pull(GPIO_BTN_FIRE, PIN_CONFIG_BIAS_PULL_UP);
     if (ret < 0)
         goto err_btn_fire;
@@ -216,6 +228,9 @@ err_btn_mode:
     gpio_free(GPIO_BTN_MODE);
 err_btn_fire:
     gpio_free(GPIO_BTN_FIRE);
+err_led:
+    gpio_set_value(GPIO_FIRE_LED, 0);
+    gpio_free(GPIO_FIRE_LED);
     return ret;
 }
 
@@ -251,6 +266,7 @@ static ssize_t ctrl_read(struct file *filp, char __user *buf, size_t count, loff
     spin_lock_irqsave(&ctrl_lock, flags);
     st.fire_pressed     = fire_pressed;
     st.fire_mode        = fire_mode;
+    st.led_on           = led_on;
     st.fire_press_count = fire_press_count;
     st.mode_press_count = mode_press_count;
     WRITE_ONCE(event_ready, 0);
@@ -276,6 +292,7 @@ static long ctrl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         spin_lock_irqsave(&ctrl_lock, flags);
         st.fire_pressed     = fire_pressed;
         st.fire_mode        = fire_mode;
+        st.led_on           = led_on;
         st.fire_press_count = fire_press_count;
         st.mode_press_count = mode_press_count;
         spin_unlock_irqrestore(&ctrl_lock, flags);
@@ -297,6 +314,15 @@ static long ctrl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         spin_unlock_irqrestore(&ctrl_lock, flags);
         if (wake)
             wake_up_interruptible(&ctrl_waitq);
+        return 0;
+
+    case CTRL_IOC_SET_LED:
+        if (copy_from_user(&val, (int __user *)arg, sizeof(val)))
+            return -EFAULT;
+        spin_lock_irqsave(&ctrl_lock, flags);
+        led_on = val ? 1 : 0;
+        gpio_set_value(GPIO_FIRE_LED, led_on);
+        spin_unlock_irqrestore(&ctrl_lock, flags);
         return 0;
 
     default:
@@ -375,5 +401,5 @@ module_init(ctrl_init);
 module_exit(ctrl_exit);
 
 MODULE_AUTHOR("Bushdoor");
-MODULE_DESCRIPTION("RPi4 Solenoid Trigger & Mode Button Driver");
+MODULE_DESCRIPTION("RPi4 Solenoid Trigger, Mode Button & BCM17 LED Driver");
 MODULE_LICENSE("Dual BSD/GPL");

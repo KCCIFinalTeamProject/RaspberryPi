@@ -37,10 +37,7 @@
 
 #define DRIVE_PERIOD_MS         50      /* 20 Hz */
 #define SERVO_PERIOD_MS         20      /* 50 Hz */
-
-#define SOL_PULSE_ON_MS         80
-#define SOL_PULSE_OFF_MS        80
-#define SOL_BURST_SHOTS         3
+#define FIRE_MIN_HOLD_TICKS     3       /* 짧은 탭 누락 방지 (60 ms) */
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -138,69 +135,6 @@ static int read_mcp3208_channel(int fd, uint8_t ch, int *out_val)
     return 0;
 }
 
-struct solenoid_fsm {
-    int mode;
-    bool button_held;
-    bool output_on;
-    int shots_remaining;        /* single/burst 잔여 발사 수, auto는 -1 사용 안 함 */
-    int64_t next_transition_ms;
-};
-
-static void solenoid_trigger_press(struct solenoid_fsm *fsm, int64_t now_ms)
-{
-    if (fsm->mode == CTRL_FIRE_MODE_SINGLE) {
-        if (fsm->shots_remaining == 0 && !fsm->output_on) {
-            fsm->shots_remaining = 1;
-            fsm->output_on = true;
-            fsm->next_transition_ms = now_ms + SOL_PULSE_ON_MS;
-        }
-    } else if (fsm->mode == CTRL_FIRE_MODE_BURST) {
-        if (fsm->shots_remaining == 0 && !fsm->output_on) {
-            fsm->shots_remaining = SOL_BURST_SHOTS;
-            fsm->output_on = true;
-            fsm->next_transition_ms = now_ms + SOL_PULSE_ON_MS;
-        }
-    } else if (fsm->mode == CTRL_FIRE_MODE_AUTO) {
-        fsm->shots_remaining = 0;
-        if (!fsm->output_on) {
-            fsm->output_on = true;
-            fsm->next_transition_ms = now_ms + SOL_PULSE_ON_MS;
-        }
-    }
-}
-
-static void solenoid_update(struct solenoid_fsm *fsm, int64_t now_ms)
-{
-    if (fsm->mode == CTRL_FIRE_MODE_AUTO) {
-        if (!fsm->button_held) {
-            fsm->output_on = false;
-            fsm->shots_remaining = 0;
-            return;
-        }
-        if (now_ms >= fsm->next_transition_ms) {
-            fsm->output_on = !fsm->output_on;
-            fsm->next_transition_ms = now_ms + (fsm->output_on ? SOL_PULSE_ON_MS : SOL_PULSE_OFF_MS);
-        }
-        return;
-    }
-
-    if (fsm->shots_remaining <= 0 && !fsm->output_on)
-        return;
-
-    if (now_ms >= fsm->next_transition_ms) {
-        if (fsm->output_on) {
-            fsm->output_on = false;
-            if (fsm->shots_remaining > 0)
-                fsm->shots_remaining--;
-            if (fsm->shots_remaining > 0)
-                fsm->next_transition_ms = now_ms + SOL_PULSE_OFF_MS;
-        } else if (fsm->shots_remaining > 0) {
-            fsm->output_on = true;
-            fsm->next_transition_ms = now_ms + SOL_PULSE_ON_MS;
-        }
-    }
-}
-
 static void send_drive_udp(int sock, const struct sockaddr_in *addr, double drive_x, double drive_y, bool estop)
 {
     char pkt[128];
@@ -281,10 +215,11 @@ int main(int argc, char *argv[])
     memset(&st, 0, sizeof(st));
     (void)ioctl(drv_fd, CTRL_IOC_GET_STATE, &st);
 
-    struct solenoid_fsm sol;
-    memset(&sol, 0, sizeof(sol));
-    sol.mode = st.fire_mode;
-    sol.button_held = (st.fire_pressed != 0);
+    int fire_mode = (st.fire_mode >= 0 && st.fire_mode < CTRL_FIRE_MODE_COUNT)
+                        ? st.fire_mode
+                        : CTRL_FIRE_MODE_SINGLE;
+    bool fire_held = (st.fire_pressed != 0);
+    int fire_min_ticks = 0;
 
     unsigned int last_fire_presses = st.fire_press_count;
     unsigned int last_mode_presses = st.mode_press_count;
@@ -302,23 +237,21 @@ int main(int argc, char *argv[])
 
         if (ret > 0 && (pfd.revents & POLLIN)) {
             if (read(drv_fd, &st, sizeof(st)) == (ssize_t)sizeof(st)) {
-                sol.button_held = (st.fire_pressed != 0);
+                fire_held = (st.fire_pressed != 0);
 
-                if (st.mode_press_count != last_mode_presses || st.fire_mode != sol.mode) {
+                if (st.mode_press_count != last_mode_presses ||
+                    (st.fire_mode >= 0 && st.fire_mode < CTRL_FIRE_MODE_COUNT && st.fire_mode != fire_mode)) {
                     last_mode_presses = st.mode_press_count;
-                    sol.mode = st.fire_mode;
-                    sol.output_on = false;
-                    sol.shots_remaining = 0;
+                    if (st.fire_mode >= 0 && st.fire_mode < CTRL_FIRE_MODE_COUNT)
+                        fire_mode = st.fire_mode;
                 }
 
                 if (st.fire_press_count != last_fire_presses) {
                     last_fire_presses = st.fire_press_count;
-                    solenoid_trigger_press(&sol, now_ms);
+                    fire_min_ticks = FIRE_MIN_HOLD_TICKS;
                 }
             }
         }
-
-        solenoid_update(&sol, now_ms);
 
         int raw_x1 = 2048, raw_y1 = 2048, raw_x2 = 2048, raw_y2 = 2048;
         if (spi_fd >= 0) {
@@ -339,19 +272,35 @@ int main(int argc, char *argv[])
         }
 
         if (now_ms >= next_servo_ms) {
-            send_servo_udp(udp_sock, &servo_addr, &servo_seq, sx, sy, false, false, sol.output_on, sol.mode);
+            bool fire_cmd = fire_held || (fire_min_ticks > 0);
+            if (fire_min_ticks > 0)
+                fire_min_ticks--;
+            send_servo_udp(udp_sock, &servo_addr, &servo_seq, sx, sy, false, false, fire_cmd, fire_mode);
             next_servo_ms = now_ms + SERVO_PERIOD_MS;
         }
 
-        /* Drain UDP ACKs so socket receive buffer never fills */
+        /* Drain UDP ACKs and mirror STM32 real sol_on state to BCM17 LED */
         char ack_buf[512];
-        while (recvfrom(udp_sock, ack_buf, sizeof(ack_buf) - 1, 0, NULL, NULL) > 0) {
+        struct sockaddr_in rx_addr;
+        socklen_t rx_len = sizeof(rx_addr);
+        ssize_t rx_n;
+        while ((rx_n = recvfrom(udp_sock, ack_buf, sizeof(ack_buf) - 1, 0,
+                                (struct sockaddr *)&rx_addr, &rx_len)) > 0) {
+            ack_buf[rx_n] = '\0';
+            if (ntohs(rx_addr.sin_port) == SERVO_UDP_PORT) {
+                int led_val = (strstr(ack_buf, "\"sol_on\":true") != NULL ||
+                               strstr(ack_buf, "\"sol_on\": true") != NULL) ? 1 : 0;
+                (void)ioctl(drv_fd, CTRL_IOC_SET_LED, &led_val);
+            }
+            rx_len = sizeof(rx_addr);
         }
     }
 
     /* Safe stop on exit */
+    int led_off = 0;
+    (void)ioctl(drv_fd, CTRL_IOC_SET_LED, &led_off);
     send_drive_udp(udp_sock, &drive_addr, 0.0, 0.0, false);
-    send_servo_udp(udp_sock, &servo_addr, &servo_seq, 0.0, 0.0, false, false, false, sol.mode);
+    send_servo_udp(udp_sock, &servo_addr, &servo_seq, 0.0, 0.0, false, false, false, fire_mode);
 
     close(udp_sock);
     if (spi_fd >= 0) close(spi_fd);

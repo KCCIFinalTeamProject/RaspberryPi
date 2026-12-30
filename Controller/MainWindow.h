@@ -42,10 +42,9 @@ private:
     void refreshInitialState();
     void extractAndRenderJpegs();
 
-    void triggerSolenoidPress(qint64 nowMs);
-    void updateSolenoidFsm(qint64 nowMs);
     void sendDrivePacket(double driveX, double driveY);
     void sendServoPacket(double servoX, double servoY);
+    void setFireLed(bool on);
     void updateFireUi();
     void updateEstopUi();
     void updateStatusBar(const QString &note = QString());
@@ -75,14 +74,14 @@ private:
     double m_lastServoX = 0.0;
     double m_lastServoY = 0.0;
 
-    /* 솔레노이드 상태 머신 (BCM22: 발사, BCM23: 단발/점사/연사) */
+    /* 솔레노이드 트리거 및 발사 모드 (BCM22: 발사 트리거, BCM23: 단발/점사/연사, 실제 발사/카운트는 STM32 ACK 기준) */
     int m_fireMode = CTRL_FIRE_MODE_SINGLE;
     bool m_fireButtonHeld = false;
-    bool m_solenoidOn = false;
-    int m_shotsRemaining = 0;
-    qint64 m_solNextTransitionMs = 0;
+    bool m_ledOn = false;
+    int m_fireMinHoldTicks = 0;     /* 짧은 탭 누락 방지용 최소 유지 틱 */
     unsigned int m_lastFirePressCount = 0;
     unsigned int m_lastModePressCount = 0;
+    unsigned int m_shotCount = 0;   /* STM32 실제 솔레노이드 누적 발사 횟수 */
 
     /* ACK 수신 상태 */
     bool m_driveAckOk = false;
@@ -93,6 +92,7 @@ private:
     double m_ackTiltDeg = 135.0;
     bool m_ackStmOk = false;
     bool m_ackServoEstop = false;
+    bool m_ackSolOn = false;
     qint64 m_lastServoAckMs = -1;
 
     /* MJPEG 스트림 */
@@ -113,7 +113,8 @@ private:
 
     QLabel *m_driveLabel = nullptr;
     QLabel *m_servoLabel = nullptr;
-    QLabel *m_joyLabel = nullptr;
+    QLabel *m_joy1Label = nullptr;
+    QLabel *m_joy2Label = nullptr;
     QLabel *m_solenoidLabel = nullptr;
     QLabel *m_statusLabel = nullptr;
 };
