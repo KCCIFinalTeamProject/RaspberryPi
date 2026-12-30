@@ -32,15 +32,11 @@ static constexpr double      JOY_DEADZONE      = 0.08;
 static constexpr double      MAX_LINEAR_VEL    = 0.20;  /* m/s (Jetson max 0.26) */
 static constexpr double      MAX_ANGULAR_VEL   = 1.20;  /* rad/s (Jetson max 1.82) */
 
-static constexpr int         SERVO_TICK_MS     = 20;    /* 50 Hz */
-static constexpr qint64      DRIVE_PERIOD_MS   = 50;    /* 20 Hz */
-static constexpr int         CENTER_PULSE_TICKS = 3;    /* 60 ms 동안 center:true 송신 */
-static constexpr qint64      ACK_TIMEOUT_MS    = 1000;
-
-/* 솔레노이드 발사 타이밍 (단발 / 점사 3발 / 연사) */
-static constexpr qint64      SOL_PULSE_ON_MS   = 80;
-static constexpr qint64      SOL_PULSE_OFF_MS  = 80;
-static constexpr int         SOL_BURST_SHOTS   = 3;
+static constexpr int         SERVO_TICK_MS       = 20;    /* 50 Hz */
+static constexpr qint64      DRIVE_PERIOD_MS     = 50;    /* 20 Hz */
+static constexpr int         CENTER_PULSE_TICKS  = 3;     /* 60 ms 동안 center:true 송신 */
+static constexpr int         FIRE_MIN_HOLD_TICKS = 3;     /* 짧은 탭 누락 방지용 최소 유지 (60 ms) */
+static constexpr qint64      ACK_TIMEOUT_MS      = 1000;
 
 namespace {
 int clampInt(int v, int lo, int hi) {
@@ -155,8 +151,9 @@ MainWindow::MainWindow(QWidget *parent)
 
     m_driveLabel    = new QLabel("주행 (:9000): vx=0.00, wz=0.00 | ACK: 대기", this);
     m_servoLabel    = new QLabel("서보 270° (:5005): Pan=135.0°, Tilt=135.0° | STM: 대기", this);
-    m_joyLabel      = new QLabel("조이스틱: J1(0.00, 0.00) | J2(0.00, 0.00)", this);
-    m_solenoidLabel = new QLabel("솔레노이드 (BCM22/23): 모드=단발 | 상태=대기", this);
+    m_joy1Label     = new QLabel("J1(주행): 0.00, 0.00 [2048, 2048]", this);
+    m_joy2Label     = new QLabel("J2(서보): 0.00, 0.00 [2048, 2048]", this);
+    m_solenoidLabel = new QLabel("모드=단발 | 상태=대기 | 발사 횟수=0", this);
 
     QFont infoFont = m_driveLabel->font();
     infoFont.setPointSize(10);
@@ -164,13 +161,15 @@ MainWindow::MainWindow(QWidget *parent)
 
     m_driveLabel->setFont(infoFont);
     m_servoLabel->setFont(infoFont);
-    m_joyLabel->setFont(infoFont);
+    m_joy1Label->setFont(infoFont);
+    m_joy2Label->setFont(infoFont);
     m_solenoidLabel->setFont(infoFont);
 
     grid->addWidget(m_driveLabel, 0, 0);
     grid->addWidget(m_servoLabel, 0, 1);
-    grid->addWidget(m_joyLabel, 1, 0);
-    grid->addWidget(m_solenoidLabel, 1, 1);
+    grid->addWidget(m_joy1Label, 1, 0);
+    grid->addWidget(m_joy2Label, 1, 1);
+    grid->addWidget(m_solenoidLabel, 2, 0, 1, 2);
     root->addWidget(telemetryBox);
 
     /* 5. 장치 상태 표시 */
@@ -196,6 +195,8 @@ MainWindow::MainWindow(QWidget *parent)
     m_spiOk = initSpi(SPI_PATH);
 
     if (m_drvOk && m_drvFd >= 0) {
+        int ledVal = 0;
+        ::ioctl(m_drvFd, CTRL_IOC_SET_LED, &ledVal);
         refreshInitialState();
         m_drvNotifier = new QSocketNotifier(m_drvFd, QSocketNotifier::Read, this);
         connect(m_drvNotifier, &QSocketNotifier::activated, this, &MainWindow::onDriverEvent);
@@ -215,9 +216,10 @@ MainWindow::~MainWindow() {
     if (m_controlTimer) {
         m_controlTimer->stop();
     }
+    setFireLed(false);
     if (m_udpSocket) {
-        m_solenoidOn = false;
-        m_shotsRemaining = 0;
+        m_fireButtonHeld = false;
+        m_fireMinHoldTicks = 0;
         m_centerTicksLeft = 0;
         sendDrivePacket(0.0, 0.0);
         sendServoPacket(0.0, 0.0);
@@ -242,6 +244,9 @@ void MainWindow::onApplyJetsonIp() {
     m_jetsonAddr = addr;
     m_lastDriveAckMs = -1;
     m_lastServoAckMs = -1;
+    m_ackSolOn = false;
+    setFireLed(false);
+    updateFireUi();
     updateStatusBar(QString("Jetson IP 변경됨: %1").arg(m_jetsonAddr.toString()));
 }
 
@@ -262,8 +267,7 @@ void MainWindow::onCenterServo() {
 void MainWindow::onCycleFireMode() {
     const int nextMode = (m_fireMode + 1) % CTRL_FIRE_MODE_COUNT;
     m_fireMode = nextMode;
-    m_solenoidOn = false;
-    m_shotsRemaining = 0;
+    m_fireMinHoldTicks = 0;
 
     if (m_drvFd >= 0) {
         int val = nextMode;
@@ -277,9 +281,10 @@ void MainWindow::onCycleFireMode() {
 void MainWindow::onToggleEstop() {
     if (!m_estop) {
         m_estop = true;
-        m_solenoidOn = false;
-        m_shotsRemaining = 0;
+        m_fireMinHoldTicks = 0;
         m_centerTicksLeft = 0;
+        m_ackSolOn = false;
+        setFireLed(false);
         updateEstopUi();
         updateFireUi();
         /* 두 포트(:9000, :5005)에 즉시 동기 송신 */
@@ -306,72 +311,6 @@ void MainWindow::onToggleEstop() {
     sendDrivePacket(0.0, 0.0);
     sendServoPacket(0.0, 0.0);
     updateStatusBar("E-STOP 해제됨");
-}
-
-void MainWindow::triggerSolenoidPress(qint64 nowMs) {
-    if (m_estop) {
-        return;
-    }
-
-    if (m_fireMode == CTRL_FIRE_MODE_SINGLE) {
-        if (m_shotsRemaining == 0 && !m_solenoidOn) {
-            m_shotsRemaining = 1;
-            m_solenoidOn = true;
-            m_solNextTransitionMs = nowMs + SOL_PULSE_ON_MS;
-        }
-    } else if (m_fireMode == CTRL_FIRE_MODE_BURST) {
-        if (m_shotsRemaining == 0 && !m_solenoidOn) {
-            m_shotsRemaining = SOL_BURST_SHOTS;
-            m_solenoidOn = true;
-            m_solNextTransitionMs = nowMs + SOL_PULSE_ON_MS;
-        }
-    } else if (m_fireMode == CTRL_FIRE_MODE_AUTO) {
-        m_shotsRemaining = 0;
-        if (!m_solenoidOn) {
-            m_solenoidOn = true;
-            m_solNextTransitionMs = nowMs + SOL_PULSE_ON_MS;
-        }
-    }
-}
-
-void MainWindow::updateSolenoidFsm(qint64 nowMs) {
-    if (m_estop) {
-        m_solenoidOn = false;
-        m_shotsRemaining = 0;
-        return;
-    }
-
-    if (m_fireMode == CTRL_FIRE_MODE_AUTO) {
-        if (!m_fireButtonHeld) {
-            m_solenoidOn = false;
-            m_shotsRemaining = 0;
-            return;
-        }
-        if (nowMs >= m_solNextTransitionMs) {
-            m_solenoidOn = !m_solenoidOn;
-            m_solNextTransitionMs = nowMs + (m_solenoidOn ? SOL_PULSE_ON_MS : SOL_PULSE_OFF_MS);
-        }
-        return;
-    }
-
-    if (m_shotsRemaining <= 0 && !m_solenoidOn) {
-        return;
-    }
-
-    if (nowMs >= m_solNextTransitionMs) {
-        if (m_solenoidOn) {
-            m_solenoidOn = false;
-            if (m_shotsRemaining > 0) {
-                m_shotsRemaining--;
-            }
-            if (m_shotsRemaining > 0) {
-                m_solNextTransitionMs = nowMs + SOL_PULSE_OFF_MS;
-            }
-        } else if (m_shotsRemaining > 0) {
-            m_solenoidOn = true;
-            m_solNextTransitionMs = nowMs + SOL_PULSE_ON_MS;
-        }
-    }
 }
 
 void MainWindow::sendDrivePacket(double driveX, double driveY) {
@@ -419,7 +358,10 @@ void MainWindow::sendServoPacket(double servoX, double servoY) {
 
     const double sx = m_estop ? 0.0 : round4(servoX);
     const double sy = m_estop ? 0.0 : round4(servoY);
-    const bool effFire = (!m_estop && m_solenoidOn);
+    const bool effFire = (!m_estop && (m_fireButtonHeld || m_fireMinHoldTicks > 0));
+    if (m_fireMinHoldTicks > 0) {
+        m_fireMinHoldTicks--;
+    }
 
     QJsonObject obj;
     obj.insert(QStringLiteral("seq"), static_cast<qint64>(m_servoSeq));
@@ -485,8 +427,42 @@ void MainWindow::onUdpReadyRead() {
             }
             m_ackStmOk = obj.value(QStringLiteral("stm_ok")).toBool(false);
             m_ackServoEstop = obj.value(QStringLiteral("estop")).toBool(false);
+
+            const bool prevAckSolOn = m_ackSolOn;
+            if (obj.contains(QStringLiteral("sol_on"))) {
+                m_ackSolOn = obj.value(QStringLiteral("sol_on")).toBool(false);
+            } else if (obj.contains(QStringLiteral("fire"))) {
+                m_ackSolOn = obj.value(QStringLiteral("fire")).toBool(false);
+            } else {
+                m_ackSolOn = false;
+            }
+
+            const bool prevShotChanged = obj.contains(QStringLiteral("shot_count"));
+            if (prevShotChanged) {
+                const qint64 cnt = obj.value(QStringLiteral("shot_count")).toVariant().toLongLong();
+                if (cnt >= 0) {
+                    m_shotCount = static_cast<unsigned int>(cnt);
+                }
+            } else if (!prevAckSolOn && m_ackSolOn) {
+                /* 하위 호환: shot_count 미포함 시 sol_on 상승 에지로 카운트 */
+                m_shotCount++;
+            }
+
             m_lastServoAckMs = nowMs;
+            setFireLed(!m_estop && m_ackStmOk && !m_ackServoEstop && m_ackSolOn);
+            updateFireUi();
         }
+    }
+}
+
+void MainWindow::setFireLed(bool on) {
+    if (m_ledOn == on) {
+        return;
+    }
+    m_ledOn = on;
+    if (m_drvFd >= 0) {
+        int val = on ? 1 : 0;
+        ::ioctl(m_drvFd, CTRL_IOC_SET_LED, &val);
     }
 }
 
@@ -495,13 +471,13 @@ void MainWindow::updateFireUi() {
     m_fireModeBtn->setText(QString("모드: %1").arg(modeKor));
 
     QString stateText = QStringLiteral("대기");
-    if (m_estop) {
+    if (m_estop || m_ackServoEstop) {
         stateText = QStringLiteral("차단(E-STOP)");
         m_solenoidLabel->setStyleSheet("color: #c62828;");
-    } else if (m_solenoidOn) {
+    } else if (m_ackSolOn) {
         stateText = QStringLiteral("발사 중");
         m_solenoidLabel->setStyleSheet("color: #d84315;");
-    } else if (m_fireButtonHeld) {
+    } else if (m_fireButtonHeld || m_fireMinHoldTicks > 0) {
         stateText = QStringLiteral("트리거 눌림");
         m_solenoidLabel->setStyleSheet("color: #1565c0;");
     } else {
@@ -509,9 +485,10 @@ void MainWindow::updateFireUi() {
     }
 
     m_solenoidLabel->setText(
-        QString("솔레노이드 (BCM22/23): 모드=%1 | 상태=%2")
+        QString("모드=%1 | 상태=%2 | 발사 횟수=%3")
             .arg(modeKor)
-            .arg(stateText));
+            .arg(stateText)
+            .arg(m_shotCount));
 }
 
 void MainWindow::updateEstopUi() {
@@ -716,7 +693,6 @@ void MainWindow::onDriverEvent() {
         return;
     }
 
-    const qint64 nowMs = m_monoTimer.elapsed();
     bool immediateSend = false;
 
     const bool prevHeld = m_fireButtonHeld;
@@ -728,18 +704,17 @@ void MainWindow::onDriverEvent() {
         if (st.fire_mode >= 0 && st.fire_mode < CTRL_FIRE_MODE_COUNT) {
             m_fireMode = st.fire_mode;
         }
-        m_solenoidOn = false;
-        m_shotsRemaining = 0;
+        m_fireMinHoldTicks = 0;
         immediateSend = true;
     }
 
     if (st.fire_press_count != m_lastFirePressCount) {
         m_lastFirePressCount = st.fire_press_count;
-        triggerSolenoidPress(nowMs);
+        if (!m_estop) {
+            m_fireMinHoldTicks = FIRE_MIN_HOLD_TICKS;
+        }
         immediateSend = true;
-    } else if (prevHeld && !m_fireButtonHeld && m_fireMode == CTRL_FIRE_MODE_AUTO) {
-        m_solenoidOn = false;
-        m_shotsRemaining = 0;
+    } else if (prevHeld != m_fireButtonHeld) {
         immediateSend = true;
     }
 
@@ -763,21 +738,32 @@ void MainWindow::onControlTick() {
     m_lastServoX = adcToNormalized(rawX2);
     m_lastServoY = adcToNormalized(rawY2);
 
-    const bool prevSolOn = m_solenoidOn;
-    updateSolenoidFsm(nowMs);
-    if (prevSolOn != m_solenoidOn) {
+    m_joy1Label->setText(
+        QString("J1(주행): %1, %2 [%3, %4]")
+            .arg(m_lastDriveX, 0, 'f', 2)
+            .arg(m_lastDriveY, 0, 'f', 2)
+            .arg(rawX1)
+            .arg(rawY1));
+    m_joy2Label->setText(
+        QString("J2(서보): %1, %2 [%3, %4]")
+            .arg(m_lastServoX, 0, 'f', 2)
+            .arg(m_lastServoY, 0, 'f', 2)
+            .arg(rawX2)
+            .arg(rawY2));
+
+    /* 서보 ACK 타임아웃 시 실제 솔레노이드 상태 및 BCM17 LED 안전 소등 */
+    if (m_ackSolOn && (m_lastServoAckMs < 0 || (nowMs - m_lastServoAckMs) > ACK_TIMEOUT_MS)) {
+        m_ackSolOn = false;
+        setFireLed(false);
         updateFireUi();
     }
 
-    m_joyLabel->setText(
-        QString("조이스틱: J1(%1, %2) | J2(%3, %4)")
-            .arg(m_lastDriveX, 0, 'f', 2)
-            .arg(m_lastDriveY, 0, 'f', 2)
-            .arg(m_lastServoX, 0, 'f', 2)
-            .arg(m_lastServoY, 0, 'f', 2));
-
     /* 서보 + 솔레노이드 채널: 50 Hz (20 ms) */
+    const bool hadMinHold = (m_fireMinHoldTicks > 0);
     sendServoPacket(m_lastServoX, m_lastServoY);
+    if (hadMinHold && m_fireMinHoldTicks == 0 && !m_fireButtonHeld) {
+        updateFireUi();
+    }
 
     /* 주행 채널: 20 Hz (50 ms) */
     if (nowMs - m_lastDriveSendMs >= DRIVE_PERIOD_MS) {
